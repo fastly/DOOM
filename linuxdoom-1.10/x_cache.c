@@ -90,6 +90,7 @@ X_WriteStateToCache(boolean global, int stateId, byte* state, int len)
 		write_options.max_age_ns =  0;
 		write_options.stale_while_revalidate_ns = s_to_ns(30);
 		write_options.length = len;
+		write_options.request_headers.handle = -1; // this is to ensure this is not seen as a "valid" handle (which 0 can be)
 
 		BodyHandle body_handle = {0};
 		ret = insert(stateString, strlen(stateString), write_mask, &write_options, &body_handle);
