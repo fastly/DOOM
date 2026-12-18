@@ -604,7 +604,7 @@ P_SetupLevel
     players[consoleplayer].viewz = 1; 
 
     // Make sure all sounds are stopped before Z_FreeTags.
-#ifndef HEADLESS
+#if !defined(HEADLESS) || defined(NEBULA)
     S_Start ();			
 #endif
     

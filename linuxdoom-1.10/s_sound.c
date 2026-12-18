@@ -191,9 +191,11 @@ S_Start(void)
 
 	// kill all playing sounds at start of level
 	//  (trust me - a good idea)
+#ifndef NEBULA
 	for (cnum = 0; cnum < numChannels; cnum++)
 		if (channels[cnum].sfxinfo)
 			S_StopChannel(cnum);
+#endif
 
 	// start new music for the level
 	mus_paused = 0;
@@ -234,7 +236,25 @@ S_Start(void)
 void
 S_StartSoundAtVolume(void *origin_p, int sfx_id, int volume)
 {
-#ifndef HEADLESS
+#if defined(NEBULA)
+	extern void nebula_doom_queue_sound(int id, int volume, int separation, int pitch);
+	int separation = NORM_SEP;
+	int pitch = NORM_PITCH;
+	mobj_t *origin = (mobj_t *)origin_p;
+	mobj_t *listener = players[consoleplayer].mo;
+
+	if (sfx_id <= 0 || sfx_id >= NUMSFX)
+		I_Error("Bad sfx #: %d", sfx_id);
+	if (origin && listener && origin != listener &&
+	    !S_AdjustSoundParams(listener, origin, &volume, &separation, &pitch))
+		return;
+	if (S_sfx[sfx_id].link) {
+		pitch = S_sfx[sfx_id].pitch;
+		volume += S_sfx[sfx_id].volume;
+	}
+	if (volume > 0)
+		nebula_doom_queue_sound(sfx_id, volume, separation, pitch);
+#elif !defined(HEADLESS)
 	int        rc;
 	int        sep;
 	int        pitch;
@@ -571,7 +591,12 @@ S_StartMusic(int m_id)
 void
 S_ChangeMusic(int musicnum, int looping)
 {
-#ifndef HEADLESS
+#if defined(NEBULA)
+	extern void nebula_doom_change_music(int musicnum, int looping);
+	if (musicnum <= mus_None || musicnum >= NUMMUSIC)
+		I_Error("Bad music number %d", musicnum);
+	nebula_doom_change_music(musicnum, looping);
+#elif !defined(HEADLESS)
 	musicinfo_t *music;
 	char         namebuf[9];
 
@@ -606,7 +631,10 @@ S_ChangeMusic(int musicnum, int looping)
 void
 S_StopMusic(void)
 {
-#ifndef HEADLESS
+#if defined(NEBULA)
+	extern void nebula_doom_change_music(int musicnum, int looping);
+	nebula_doom_change_music(0, 0);
+#elif !defined(HEADLESS)
 	if (mus_playing) {
 		if (mus_paused)
 			I_ResumeSong(mus_playing->handle);

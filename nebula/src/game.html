@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nebula streaming demo</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; max-width: 720px; margin: 3rem auto; padding: 0 1rem; }
+    canvas { width: 100%; background: #101b32; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <h1>Nebula streaming demo</h1>
+  <p>A guest streams a moving ball at a target of 30 updates per second.</p>
+  <canvas id="game" width="600" height="200"></canvas>
+  <p id="status">Connecting...</p>
+  <script>
+    const canvas = document.getElementById("game");
+    const context = canvas.getContext("2d");
+    const status = document.getElementById("status");
+    const events = new EventSource("/game/events");
+    events.onopen = () => { status.textContent = "Connected; waiting for updates..."; };
+    events.onmessage = ({ data }) => {
+      const state = JSON.parse(data);
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#59d5ff";
+      context.beginPath();
+      context.arc(20 + state.x / 120 * 560, 100, 15, 0, 2 * Math.PI);
+      context.fill();
+      status.textContent = `Connected · frame ${state.frame}`;
+    };
+    events.onerror = () => { status.textContent = "Disconnected; reconnecting..."; };
+  </script>
+</body>
+</html>

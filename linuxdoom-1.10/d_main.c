@@ -393,10 +393,12 @@ D_OneLoop(void)
 		gametic++;
 		maketic++;
 	} else {
-		clock_t ticsstart = clock();
-		TryRunTics(); // will run at least one tic
-		clock_t ticend = clock();
 #ifndef QUIET_XQD
+		clock_t ticsstart = clock();
+#endif
+		TryRunTics(); // will run at least one tic
+#ifndef QUIET_XQD
+		clock_t ticend = clock();
 		printf("TryRunTics took  %f\n", 1000.0*(double)(ticend-ticsstart) / CLOCKS_PER_SEC);
 #endif
 	}
@@ -404,10 +406,12 @@ D_OneLoop(void)
 	S_UpdateSounds(players[consoleplayer].mo); // move positional sounds
 
 	// Update display, next frame, with current state.
-	clock_t dispstart = clock();
-	D_Display();
-	clock_t dispend = clock();
 #ifndef QUIET_XQD
+	clock_t dispstart = clock();
+#endif
+	D_Display();
+#ifndef QUIET_XQD
+	clock_t dispend = clock();
 	printf("D_display took  %f\n", 1000.0*(double)(dispend-dispstart) / CLOCKS_PER_SEC);
 #endif
 #ifdef __EMSCRIPTEN__
@@ -672,6 +676,11 @@ D_DoomLoop(void)
 
 #ifdef __EMSCRIPTEN__
 	emscripten_request_animation_frame_loop(D_OneLoop, 0);
+#elif defined(NEBULA)
+	D_CheckNetGame(0);
+	ST_Start();
+	HU_Start();
+	singletics = true;
 #elif defined(XQD)
 
 	clock_t start=clock();

@@ -93,8 +93,16 @@ $(O)/linuxxdoom:	$(OBJS) $(O)/i_main.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $(OBJS) $(O)/i_main.o \
 	-o $(O)/linuxxdoom $(LIBS)
 
+$(O)/libdoom.a: $(OBJS) $(O)/nebula_bridge.o
+	$(AR) rcs $@ $^
+
+$(O)/nebula_bridge.o: ../nebula/doom_bridge.c
+	$(CC) $(CFLAGS) -I. -c $< -o $@
+
 $(O)/%.o:	%.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
+
+-include $(OBJS:.o=.d) $(O)/nebula_bridge.d
 
 #############################################################
 #

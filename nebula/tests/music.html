@@ -1,0 +1,66 @@
+<!doctype html>
+<title>DOOM music tests</title>
+<pre id="result">Running</pre>
+<script src="../src/music.js"></script>
+<script>
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  function mus(score) {
+    return new Uint8Array([77, 85, 83, 26, score.length, 0, 16, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, ...score]);
+  }
+  function rejects(data) {
+    try { parseMus(data); } catch (error) { return; }
+    throw new Error("Malformed MUS was accepted");
+  }
+  function param() {
+    return { value: 0, setValueAtTime() {}, linearRampToValueAtTime() {},
+      cancelScheduledValues() {}, setTargetAtTime() {} };
+  }
+  function context() {
+    const sources = [];
+    return {
+      currentTime: 0,
+      destination: {},
+      sources,
+      createGain() { return { gain: param(), connect(node) { return node; } }; },
+      createStereoPanner() { return { pan: param(), connect(node) { return node; } }; },
+      createOscillator() {
+        const source = { frequency: param(), detune: param(), stops: [],
+          connect(node) { return node; }, start() {}, stop(time) { this.stops.push(time); } };
+        sources.push(source);
+        return source;
+      },
+    };
+  }
+  try {
+    const score = mus([0x90, 0xbc, 100, 0x81, 0x0c, 0x80, 60, 14, 0x60]);
+    const parsed = parseMus(score);
+    assert(parsed.events.length === 3 && parsed.events[1].time === 1,
+      "variable-length delay or events were parsed incorrectly");
+    assert(parsed.duration === 1.1, "incorrect score duration");
+    rejects(score.slice(0, 10));
+    rejects(score.slice(0, -1));
+    rejects(mus([0x90, 0xbc]));
+    rejects(mus([0x90, 0xbc, 100, 0x81]));
+
+    const audio = context();
+    const player = new DoomMusic(audio);
+    player.play(score, true);
+    assert(audio.sources.length === 1, "first note was not scheduled");
+    audio.currentTime = 1.05;
+    player.schedule();
+    assert(audio.sources[0].stops.length > 0, "note release was not scheduled");
+    assert(audio.sources.length === 2, "loop did not restart");
+    player.play(score, false);
+    assert(audio.sources[1].stops.length > 0, "changing tracks did not stop old notes");
+    player.stop();
+    assert(audio.sources[2].stops.length > 0 && player.timer === null,
+      "stopping playback did not stop notes and timer");
+    document.getElementById("result").textContent = "PASS";
+  } catch (error) {
+    document.getElementById("result").textContent = `FAIL: ${error.message}`;
+    throw error;
+  }
+</script>

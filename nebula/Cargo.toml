@@ -1,0 +1,14 @@
+[package]
+name = "guest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "0.61.1", features = ["async-spawn"] }
+
+[profile.release]
+opt-level = "s"

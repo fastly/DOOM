@@ -14,3 +14,37 @@ NOTE: jliew@fastly.com currently has access to the Compute service so you will n
 [Fastly DOOM Demo Documentation](https://www.fastly.com/documentation/solutions/demos/doom/)
 
 [Fastly Blog: Porting DOOM to Compute@Edge](https://www.fastly.com/blog/compute-edge-porting-the-iconic-video-game-doom)
+
+## Nebula streaming prototype
+
+The separate `nebula` guest streams 320×200 frames at a target of one frame per
+DOOM tic (35 per second). Open `https://nebula.justinliew.net/doom` after
+deploying. Controls are experimental: the browser sends key state separately
+and input only works if its request reaches a streaming instance with spare
+concurrency. Input is unauthenticated, so anyone can control a game reached by
+their request. There are no checkpoints; game state is per instance and can
+disappear when an instance is retired. Only one stream at a time can use each
+instance's engine. The uncompressed stream uses roughly 2.3 MB/s per viewer.
+Press a game key to enable browser sound. The guest
+sends sound effects and music changes with the video stream. Music uses a
+lightweight browser synthesizer, so instruments do not match the original
+soundtrack.
+
+The stream response reports its instance's hard limit in
+`X-Doom-Concurrency-Limit`. A limit of at least two is required for input to
+reach an instance while it streams. `/doom/capacity` reports the limit, declared
+capacity and whether the instance handling that diagnostic is streaming.
+
+Build with Rust stable and the `wasm32-wasip2` target, plus WASI SDK 20. The
+SDK defaults to `/opt/wasi-sdk-20.0`; set `WASI_SDK_PATH` to use another path.
+The bundled WIT is pinned to the target Nebula deployment.
+
+```bash
+cd nebula
+cargo build --release
+```
+
+Publish `target/wasm32-wasip2/release/guest.wasm` with the tenant's upload
+script. The WASI 0.2 standard library target is used because SDK 20's C
+objects cannot link with the WASI 0.3 cooperative-threading target; the guest
+still exports the required WASI 0.3 HTTP handler.

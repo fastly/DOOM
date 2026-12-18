@@ -1,0 +1,52 @@
+package nebula:host;
+
+/// Host->guest lifecycle signalling
+interface lifecycle {
+  /// A lifecycle event delivered by the host through `notify`.
+  variant signal {
+    /// The host is about to shut this instance down. The payload is the grace
+    /// budget in milliseconds: return from `notify` before it elapses to finish
+    /// cleaning up gracefully. Overrun it and the host forcibly traps the guest
+    /// (via the store's epoch deadline) and drops it.
+    shutdown(u32),
+  }
+
+  /// Notify the guest of a lifecycle event. `async` so the guest can await its
+  /// own cleanup — flushing buffers, finishing background work — before
+  /// returning. Returning from `notify` is the guest's signal that cleanup is
+  /// complete and the host may drop it.
+  notify: async func(sig: signal);
+}
+
+/// Guest->host concurrency and lifecycle requests.
+///
+/// The host keeps these counters in its own memory, outside the guest's store, so
+/// it can read them while scheduling without entering the store — which it cannot
+/// do cheaply while the guest is running.
+interface concurrency {
+  /// The host's hard ceiling on outstanding requests for this instance, from
+  /// service metadata.
+  limit: func() -> u32;
+
+  /// How many requests this instance is currently willing to have outstanding.
+  capacity: func() -> u32;
+
+  /// Set that number, clamped to `limit`. Takes effect on the host's next
+  /// dispatch decision: raising it allows more work immediately, lowering it
+  /// stops further dispatch but never recalls work already handed over, so a
+  /// reduction below the current outstanding count is honored as that work
+  /// drains.
+  set-capacity: func(n: u32);
+
+  /// Ask the host to stop sending this instance more work and begin shutting it
+  /// down. This is a request, not a claim of readiness: the guest may still have
+  /// requests outstanding, and its cleanup opportunity comes later, when the host
+  /// delivers `lifecycle.notify(shutdown)`.
+  request-shutdown: func();
+}
+
+world middleware {
+  include wasi:http/middleware@0.3.0;
+  import concurrency;
+  export lifecycle;
+}

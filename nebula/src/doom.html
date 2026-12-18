@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DOOM on Nebula</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; background: #111; color: #eee; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+    canvas { width: 100%; aspect-ratio: 8 / 5; image-rendering: pixelated; background: #000; }
+  </style>
+</head>
+<body>
+  <h1>DOOM on Nebula</h1>
+  <p>W/S move, A/D turn, Q/E strafe, F fires, U uses, Shift runs. Input is experimental and unauthenticated; requests may reach another instance.</p>
+  <span id="audio-status"></span>
+  <span id="music-status"></span>
+  <canvas id="screen" width="320" height="200"></canvas>
+  <p id="status">Connecting...</p>
+  <p id="input-status">Input: waiting for stream</p>
+  <script src="/doom/music.js"></script>
+  <script>
+    const canvas = document.getElementById("screen");
+    const context = canvas.getContext("2d");
+    const status = document.getElementById("status");
+    const inputStatus = document.getElementById("input-status");
+    const audioStatus = document.getElementById("audio-status");
+    const musicStatus = document.getElementById("music-status");
+    const frameSize = 768 + 320 * 200;
+    const frame = new Uint8Array(frameSize);
+    const image = context.createImageData(320, 200);
+    const frameHeader = new Uint8Array(frameSize + 4);
+    let offset = 0;
+    let audioData = null;
+    let audioOffset = 0;
+    let count = 0;
+    let audioContext = null;
+    let audioEnabling = false;
+    let music = null;
+    let currentMusic = null;
+    let activeSounds = 0;
+    let streaming = false;
+    let keys = 0;
+    let sending = false;
+    let pending = false;
+    const keyBits = {
+      KeyW: 0, KeyS: 1, KeyA: 2, KeyD: 3, KeyQ: 4, KeyE: 5,
+      KeyF: 6, KeyU: 7, ShiftLeft: 8, ShiftRight: 8,
+    };
+    const pressed = new Set();
+
+    async function enableAudio() {
+      if (audioEnabling || (audioContext?.state === "running" && music)) return;
+      audioEnabling = true;
+      try {
+        audioContext ??= new AudioContext();
+        await audioContext.resume();
+        music ??= new DoomMusic(audioContext);
+        if (currentMusic && !music.song) {
+          music.play(currentMusic.data, currentMusic.looping);
+        }
+        audioStatus.textContent = "";
+      } catch (error) {
+        audioStatus.textContent = `Audio unavailable: ${error.message}`;
+      } finally {
+        audioEnabling = false;
+      }
+    }
+
+    function playSounds(data) {
+      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      let cursor = 0;
+      while (cursor < data.length) {
+        if (data.length - cursor < 7) throw new Error("Truncated sound event");
+        const volume = data[cursor];
+        const separation = data[cursor + 1];
+        const pitch = data[cursor + 2];
+        const length = view.getUint32(cursor + 3, true);
+        cursor += 7;
+        if (length > data.length - cursor) throw new Error("Invalid audio event length");
+        if (volume === 255) {
+          if (separation > 1 || pitch !== 0) throw new Error("Invalid music event");
+          if (length === 0) {
+            currentMusic = null;
+            music?.stop();
+            musicStatus.textContent = "";
+          } else {
+            currentMusic = { data: data.slice(cursor, cursor + length), looping: separation === 1 };
+            try {
+              if (music) {
+                music.play(currentMusic.data, currentMusic.looping);
+              } else {
+                parseMus(currentMusic.data);
+              }
+              musicStatus.textContent = "";
+            } catch (error) {
+              currentMusic = null;
+              music?.stop();
+              musicStatus.textContent = `Music unavailable: ${error.message}`;
+            }
+          }
+          cursor += length;
+          continue;
+        }
+        if (length < 8) throw new Error("Invalid sound length");
+        const format = view.getUint16(cursor, true);
+        const rate = view.getUint16(cursor + 2, true);
+        const samples = view.getUint32(cursor + 4, true);
+        if (format !== 3 || rate < 4000 || rate > 48000 || samples > length - 8 || samples <= 32) {
+          throw new Error("Unsupported DOOM sound sample");
+        }
+        if (audioContext?.state === "running" && activeSounds < 32) {
+          const sampleCount = samples - 32;
+          const buffer = audioContext.createBuffer(1, sampleCount, rate);
+          const channel = buffer.getChannelData(0);
+          for (let i = 0; i < sampleCount; i++) {
+            channel[i] = (data[cursor + 24 + i] - 128) / 128;
+          }
+          const source = audioContext.createBufferSource();
+          const gain = audioContext.createGain();
+          const pan = audioContext.createStereoPanner();
+          source.buffer = buffer;
+          source.playbackRate.value = pitch / 128;
+          gain.gain.value = Math.min(volume / 15, 1) * 0.5;
+          pan.pan.value = Math.max(-1, Math.min(1, (separation - 128) / 127));
+          source.connect(gain).connect(pan).connect(audioContext.destination);
+          activeSounds++;
+          source.onended = () => { activeSounds--; };
+          source.start();
+        }
+        cursor += length;
+      }
+    }
+
+    function updateKeys() {
+      keys = 0;
+      for (const code of pressed) keys |= 1 << keyBits[code];
+      sendInput();
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (!(event.code in keyBits)) return;
+      event.preventDefault();
+      enableAudio();
+      if (!pressed.has(event.code)) {
+        pressed.add(event.code);
+        updateKeys();
+      }
+    });
+    document.addEventListener("keyup", (event) => {
+      if (!(event.code in keyBits)) return;
+      event.preventDefault();
+      pressed.delete(event.code);
+      updateKeys();
+    });
+    window.addEventListener("blur", () => {
+      pressed.clear();
+      updateKeys();
+    });
+
+    async function sendInput() {
+      if (!streaming) return;
+      if (sending) {
+        pending = true;
+        return;
+      }
+      sending = true;
+      const sentKeys = keys;
+      try {
+        const response = await fetch(`/doom/input?keys=${sentKeys}`, {
+          method: "POST",
+          signal: AbortSignal.timeout(2000),
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        inputStatus.textContent = "Input: accepted by a streaming instance (routing is not guaranteed)";
+      } catch (error) {
+        inputStatus.textContent = `Input: ${error.message}; retrying`;
+      } finally {
+        sending = false;
+        if (pending) {
+          pending = false;
+          sendInput();
+        }
+      }
+    }
+    setInterval(sendInput, 250);
+
+    function render() {
+      for (let i = 0; i < 320 * 200; i++) {
+        const color = frame[768 + i] * 3;
+        image.data[4 * i] = frame[color];
+        image.data[4 * i + 1] = frame[color + 1];
+        image.data[4 * i + 2] = frame[color + 2];
+        image.data[4 * i + 3] = 255;
+      }
+      context.putImageData(image, 0, 0);
+      status.textContent = `Streaming · ${++count} frames`;
+    }
+
+    async function start() {
+      try {
+        const response = await fetch("/doom/frames", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+        if (response.headers.get("x-doom-stream-format") !== "frame-audio-v2") {
+          throw new Error("Unsupported stream format");
+        }
+        const limit = response.headers.get("x-doom-concurrency-limit");
+        if (Number(limit) < 2) {
+          inputStatus.textContent = `Input unavailable: instance concurrency limit is ${limit}`;
+        } else {
+          streaming = true;
+          sendInput();
+        }
+        const reader = response.body.getReader();
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error("Stream ended");
+          let cursor = 0;
+          while (cursor < value.length) {
+            if (audioData !== null) {
+              const length = Math.min(audioData.length - audioOffset, value.length - cursor);
+              audioData.set(value.subarray(cursor, cursor + length), audioOffset);
+              audioOffset += length;
+              cursor += length;
+              if (audioOffset === audioData.length) {
+                playSounds(audioData);
+                audioData = null;
+                audioOffset = 0;
+              }
+            } else {
+              const length = Math.min(frameHeader.length - offset, value.length - cursor);
+              frameHeader.set(value.subarray(cursor, cursor + length), offset);
+              offset += length;
+              cursor += length;
+              if (offset === frameHeader.length) {
+                frame.set(frameHeader.subarray(0, frameSize));
+                const length = new DataView(frameHeader.buffer).getUint32(frameSize, true);
+                if (length > 1_000_000) throw new Error("Frame audio too large");
+                render();
+                offset = 0;
+                if (length > 0) audioData = new Uint8Array(length);
+              }
+            }
+          }
+        }
+      } catch (error) {
+        streaming = false;
+        music?.stop();
+        status.textContent = `Disconnected: ${error.message}. Refresh to reconnect.`;
+      }
+    }
+    start();
+  </script>
+</body>
+</html>
