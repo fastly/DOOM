@@ -295,6 +295,21 @@ void I_InitNetwork (int playerindex)
 	printf ("using alternate port %i\n",DOOMPORT);
     }
 
+    // Nebula multiplayer shares one local simulation across four players.
+#ifdef NEBULA
+    extern int nebula_doom_multiplayer_enabled(void);
+    if (nebula_doom_multiplayer_enabled())
+    {
+	doomcom->id = DOOMCOM_ID;
+	doomcom->numplayers = MAXPLAYERS;
+	doomcom->numnodes = 1;
+	doomcom->deathmatch = true;
+	doomcom->consoleplayer = 0;
+	netgame = true;
+	return;
+    }
+#endif
+
     // parse network game options,
     //  -net <consoleplayer> <host> <host> ...
 #ifndef XQDMP

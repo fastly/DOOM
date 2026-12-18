@@ -238,13 +238,39 @@ S_StartSoundAtVolume(void *origin_p, int sfx_id, int volume)
 {
 #if defined(NEBULA)
 	extern void nebula_doom_queue_sound(int id, int volume, int separation, int pitch);
+	extern void nebula_doom_queue_sound_for_player(int player, int id, int volume, int separation, int pitch);
+	extern int nebula_doom_multiplayer_enabled(void);
 	int separation = NORM_SEP;
 	int pitch = NORM_PITCH;
 	mobj_t *origin = (mobj_t *)origin_p;
-	mobj_t *listener = players[consoleplayer].mo;
 
 	if (sfx_id <= 0 || sfx_id >= NUMSFX)
 		I_Error("Bad sfx #: %d", sfx_id);
+	if (nebula_doom_multiplayer_enabled()) {
+		for (int player = 0; player < MAXPLAYERS; ++player) {
+			int player_volume = volume;
+			int player_separation = NORM_SEP;
+			int player_pitch = NORM_PITCH;
+			mobj_t *listener = players[player].mo;
+			if (!playeringame[player])
+				continue;
+			if (origin && listener && origin != listener &&
+			    !S_AdjustSoundParams(listener, origin, &player_volume,
+						 &player_separation, &player_pitch))
+				continue;
+			if (S_sfx[sfx_id].link) {
+				player_pitch = S_sfx[sfx_id].pitch;
+				player_volume += S_sfx[sfx_id].volume;
+			}
+			if (player_volume > 0)
+				nebula_doom_queue_sound_for_player(
+					player, sfx_id, player_volume,
+					player_separation, player_pitch);
+		}
+		return;
+	}
+
+	mobj_t *listener = players[consoleplayer].mo;
 	if (origin && listener && origin != listener &&
 	    !S_AdjustSoundParams(listener, origin, &volume, &separation, &pitch))
 		return;

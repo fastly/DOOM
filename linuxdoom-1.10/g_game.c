@@ -518,6 +518,36 @@ void G_DoLoadLevel (void)
     memset (mousebuttons, 0, sizeof(mousebuttons)); 
     memset (joybuttons, 0, sizeof(joybuttons)); 
 } 
+
+#ifdef NEBULA
+void G_BuildTiccmdForPlayer (ticcmd_t *cmd, int player, unsigned int keys)
+{
+    static int player_turnheld[MAXPLAYERS];
+    static const int keycodes[] = {
+        'W', 'S', 'A', 'D', 'Q', 'E', 'F', 'U', KEY_RSHIFT
+    };
+    boolean saved_keys[NUMKEYS];
+    int saved_consoleplayer = consoleplayer;
+    int saved_turnheld = turnheld;
+
+    if (player < 0 || player >= MAXPLAYERS)
+        return;
+
+    memcpy(saved_keys, gamekeydown, sizeof(saved_keys));
+    memset(gamekeydown, 0, sizeof(gamekeydown));
+    for (int i = 0; i < (int)(sizeof(keycodes) / sizeof(keycodes[0])); ++i)
+        gamekeydown[keycodes[i]] = (keys & (1u << i)) != 0;
+
+    consoleplayer = player;
+    turnheld = player_turnheld[player];
+    G_BuildTiccmd(cmd);
+    player_turnheld[player] = turnheld;
+
+    turnheld = saved_turnheld;
+    consoleplayer = saved_consoleplayer;
+    memcpy(gamekeydown, saved_keys, sizeof(saved_keys));
+}
+#endif
  
  
 //

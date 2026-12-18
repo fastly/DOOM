@@ -152,6 +152,10 @@ void
 D_ProcessEvents(void);
 void
 G_BuildTiccmd(ticcmd_t *cmd);
+#ifdef NEBULA
+extern int nebula_doom_multiplayer_enabled(void);
+extern unsigned int nebula_doom_multiplayer_keys(int player);
+#endif
 void
 D_DoAdvanceDemo(void);
 
@@ -385,6 +389,17 @@ D_OneLoop(void)
 		I_StartTic();
 #endif
 		D_ProcessEvents();
+#ifdef NEBULA
+		if (nebula_doom_multiplayer_enabled()) {
+			for (int player = 0; player < MAXPLAYERS; ++player) {
+				if (playeringame[player])
+					G_BuildTiccmdForPlayer(
+						&netcmds[player][maketic % BACKUPTICS],
+						player,
+						nebula_doom_multiplayer_keys(player));
+			}
+		} else
+#endif
 		G_BuildTiccmd(&netcmds[consoleplayer][maketic % BACKUPTICS]);
 		if (advancedemo)
 			D_DoAdvanceDemo();
@@ -409,7 +424,10 @@ D_OneLoop(void)
 #ifndef QUIET_XQD
 	clock_t dispstart = clock();
 #endif
-	D_Display();
+#ifdef NEBULA
+	if (!nebula_doom_multiplayer_enabled())
+#endif
+		D_Display();
 #ifndef QUIET_XQD
 	clock_t dispend = clock();
 	printf("D_display took  %f\n", 1000.0*(double)(dispend-dispstart) / CLOCKS_PER_SEC);
@@ -1302,6 +1320,10 @@ D_DoomMain(void)
 		deathmatch = 2;
 	else if (M_CheckParm("-deathmatch"))
 		deathmatch = 1;
+#ifdef NEBULA
+	if (nebula_doom_multiplayer_enabled())
+		deathmatch = 1;
+#endif
 // forcing deathmatch on
 #ifdef XQDMP
 	deathmatch = 1;

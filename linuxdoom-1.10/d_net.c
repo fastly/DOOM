@@ -597,6 +597,13 @@ void D_CheckNetGame (int playerindex)
     
     netbuffer = &doomcom->data;
     consoleplayer = displayplayer = doomcom->consoleplayer;
+#ifdef NEBULA
+    {
+	extern int nebula_doom_multiplayer_enabled(void);
+	if (nebula_doom_multiplayer_enabled())
+	    doomcom->numplayers = MAXPLAYERS;
+    }
+#endif
 #ifdef XQDMP
 	doomcom->numplayers = 4;
 #endif

@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DOOM Deathmatch on Nebula</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; background: #111; color: #eee; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+    canvas { width: 100%; aspect-ratio: 8 / 5; image-rendering: pixelated; background: #000; }
+    button, input { font: inherit; padding: .5rem .75rem; }
+    #screen, #game, #room-panel { display: none; }
+    #room-link, #status, #input-status { overflow-wrap: anywhere; }
+    #room-code { max-width: 100%; box-sizing: border-box; }
+    #touch-controls { display: none; gap: .75rem; justify-content: space-between; margin: .5rem 0; }
+    .touch-group { display: grid; grid-template-columns: repeat(3, minmax(3rem, 1fr)); gap: .3rem; }
+    .touch-actions { grid-template-columns: minmax(4rem, 1fr); }
+    .touch-controls-button { min-width: 3rem; min-height: 3rem; padding: .3rem; color: #fff; background: #333; border: 1px solid #888; border-radius: .4rem; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+    .touch-controls-button.pressed { background: #8b352d; }
+    .touch-spacer { visibility: hidden; }
+    @media (any-pointer: coarse) {
+      #touch-controls { display: flex; }
+      body { margin: .5rem auto; }
+    }
+  </style>
+</head>
+<body>
+  <h1>DOOM Deathmatch</h1>
+  <p>Four players share one deathmatch. W/S move, A/D turn, Q/E strafe, F fires, U uses, Shift runs.</p>
+  <p id="status">Create a room or join with its room code.</p>
+  <section id="lobby">
+    <button id="create">Create room</button>
+    <p>
+      <label for="room-code">Room code or link</label>
+      <input id="room-code" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button id="join">Join room</button>
+    </p>
+  </section>
+  <section id="room-panel">
+    <p>Share this link with up to three other players:</p>
+    <p><a id="room-link"></a></p>
+    <p id="player"></p>
+    <span id="audio-status"></span>
+    <span id="music-status"></span>
+  </section>
+  <section id="game">
+    <canvas id="screen" width="320" height="200"></canvas>
+    <div id="touch-controls" aria-label="Touch controls">
+      <div class="touch-group" aria-label="Movement">
+        <span class="touch-spacer"></span>
+        <button type="button" class="touch-controls-button" data-key="KeyW" aria-label="Move forward">Forward</button>
+        <span class="touch-spacer"></span>
+        <button type="button" class="touch-controls-button" data-key="KeyA" aria-label="Turn left">Turn L</button>
+        <button type="button" class="touch-controls-button" data-key="KeyS" aria-label="Move backward">Back</button>
+        <button type="button" class="touch-controls-button" data-key="KeyD" aria-label="Turn right">Turn R</button>
+        <button type="button" class="touch-controls-button" data-key="KeyQ" aria-label="Strafe left">Strafe L</button>
+        <span class="touch-spacer"></span>
+        <button type="button" class="touch-controls-button" data-key="KeyE" aria-label="Strafe right">Strafe R</button>
+      </div>
+      <div class="touch-group touch-actions" aria-label="Actions">
+        <button type="button" class="touch-controls-button" data-key="KeyU">Use</button>
+        <button type="button" class="touch-controls-button" data-key="KeyF">Fire</button>
+        <button type="button" class="touch-controls-button" data-key="ShiftLeft">Run</button>
+      </div>
+    </div>
+    <p id="input-status">Connecting to the room instance...</p>
+  </section>
+  <script src="/doom/music.js"></script>
+  <script>
+    const canvas = document.getElementById("screen");
+    const context = canvas.getContext("2d");
+    const status = document.getElementById("status");
+    const inputStatus = document.getElementById("input-status");
+    const audioStatus = document.getElementById("audio-status");
+    const musicStatus = document.getElementById("music-status");
+    const roomCode = document.getElementById("room-code");
+    const joinButton = document.getElementById("join");
+    const frameSize = 768 + 320 * 200;
+    const frame = new Uint8Array(frameSize);
+    const image = context.createImageData(320, 200);
+    const keyBits = {
+      KeyW: 0, KeyS: 1, KeyA: 2, KeyD: 3, KeyQ: 4, KeyE: 5,
+      KeyF: 6, KeyU: 7, ShiftLeft: 8, ShiftRight: 8,
+    };
+    const pressed = new Set();
+    const touchPointers = new Map();
+    const sessionTokens = new Map();
+    let room = "";
+    let token = "";
+    let playerIndex = -1;
+    let keys = 0;
+    let active = false;
+    let joining = false;
+    let joinAttempt = 0;
+    let lastSequence = null;
+    let audioContext = null;
+    let audioEnabling = false;
+    let music = null;
+    let currentMusic = null;
+    let activeSounds = 0;
+
+    function randomToken() {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    }
+
+    function getRoomToken(roomId) {
+      if (sessionTokens.has(roomId)) return sessionTokens.get(roomId);
+      try {
+        return sessionStorage.getItem(`doom-room:${roomId}`);
+      } catch (error) {
+        console.warn("Room token storage unavailable:", error);
+        return null;
+      }
+    }
+
+    function saveRoomToken(roomId, value) {
+      sessionTokens.set(roomId, value);
+      try {
+        sessionStorage.setItem(`doom-room:${roomId}`, value);
+      } catch (error) {
+        console.warn("Room token storage unavailable; reloading may lose the player slot:", error);
+      }
+    }
+
+    function sleep(milliseconds) {
+      return new Promise((resolve) => setTimeout(resolve, milliseconds));
+    }
+
+    async function enableAudio() {
+      if (audioEnabling || (audioContext?.state === "running" && music)) return;
+      audioEnabling = true;
+      try {
+        if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        await audioContext.resume();
+        if (!music) music = new DoomMusic(audioContext);
+        if (currentMusic && !music.song) {
+          music.play(currentMusic.data, currentMusic.looping);
+        }
+        audioStatus.textContent = "";
+      } catch (error) {
+        audioStatus.textContent = `Audio unavailable: ${error.message}`;
+      } finally {
+        audioEnabling = false;
+      }
+    }
+
+    function playAudioEvents(data) {
+      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      let cursor = 0;
+      while (cursor < data.length) {
+        if (data.length - cursor < 7) throw new Error("Truncated sound event");
+        const volume = data[cursor];
+        const separation = data[cursor + 1];
+        const pitch = data[cursor + 2];
+        const length = view.getUint32(cursor + 3, true);
+        cursor += 7;
+        if (length > data.length - cursor) throw new Error("Invalid audio event length");
+        if (volume === 255) {
+          if (separation > 1 || pitch !== 0) throw new Error("Invalid music event");
+          if (length === 0) {
+            currentMusic = null;
+            music?.stop();
+            musicStatus.textContent = "";
+          } else {
+            currentMusic = { data: data.slice(cursor, cursor + length), looping: separation === 1 };
+            try {
+              if (music) music.play(currentMusic.data, currentMusic.looping);
+              else parseMus(currentMusic.data);
+              musicStatus.textContent = "";
+            } catch (error) {
+              currentMusic = null;
+              music?.stop();
+              musicStatus.textContent = `Music unavailable: ${error.message}`;
+            }
+          }
+          cursor += length;
+          continue;
+        }
+        if (length < 8) throw new Error("Invalid sound length");
+        const format = view.getUint16(cursor, true);
+        const rate = view.getUint16(cursor + 2, true);
+        const samples = view.getUint32(cursor + 4, true);
+        if (format !== 3 || rate < 4000 || rate > 48000 || samples > length - 8 || samples <= 32) {
+          throw new Error("Unsupported DOOM sound sample");
+        }
+        if (audioContext?.state === "running" && activeSounds < 32) {
+          const sampleCount = samples - 32;
+          const buffer = audioContext.createBuffer(1, sampleCount, rate);
+          const channel = buffer.getChannelData(0);
+          for (let i = 0; i < sampleCount; i++) {
+            channel[i] = (data[cursor + 24 + i] - 128) / 128;
+          }
+          const source = audioContext.createBufferSource();
+          const gain = audioContext.createGain();
+          const pan = audioContext.createStereoPanner();
+          source.buffer = buffer;
+          source.playbackRate.value = pitch / 128;
+          gain.gain.value = Math.min(volume / 15, 1) * 0.5;
+          pan.pan.value = Math.max(-1, Math.min(1, (separation - 128) / 127));
+          source.connect(gain).connect(pan).connect(audioContext.destination);
+          activeSounds++;
+          source.onended = () => { activeSounds--; };
+          source.start();
+        }
+        cursor += length;
+      }
+    }
+
+    function render(data) {
+      frame.set(data);
+      for (let i = 0; i < 320 * 200; i++) {
+        const color = frame[768 + i] * 3;
+        image.data[4 * i] = frame[color];
+        image.data[4 * i + 1] = frame[color + 1];
+        image.data[4 * i + 2] = frame[color + 2];
+        image.data[4 * i + 3] = 255;
+      }
+      context.putImageData(image, 0, 0);
+    }
+
+    async function requestJson(path, timeout = 3000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeout);
+      try {
+        return await fetch(path, {
+          method: "POST",
+          cache: "no-store",
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function createRoom() {
+      let hostToken;
+      try {
+        hostToken = randomToken();
+      } catch (error) {
+        status.textContent = `Unable to create a secure player token: ${error.message}. Open this page over HTTPS.`;
+        return;
+      }
+      document.getElementById("create").disabled = true;
+      status.textContent = "Finding an available game instance...";
+      while (true) {
+        try {
+          const response = await requestJson(`/doom/multiplayer/rooms?token=${hostToken}`, 10000);
+          if (response.status === 503) {
+            const reason = (await response.text()).trim();
+            status.textContent = reason
+              ? `Waiting for a free game instance: ${reason}`
+              : "Waiting for a free game instance...";
+            await sleep(600);
+            continue;
+          }
+          if (!response.ok) {
+            status.textContent = `Room creation failed: HTTP ${response.status}: ${await response.text()}`;
+            document.getElementById("create").disabled = false;
+            return;
+          }
+          const details = await response.json();
+          saveRoomToken(details.room, hostToken);
+          history.replaceState(null, "", `?room=${details.room}`);
+          await joinRoom(details.room, hostToken);
+          return;
+        } catch (error) {
+          status.textContent = `Room creation failed: ${error.message}`;
+          await sleep(800);
+        }
+      }
+    }
+
+    async function joinRoom(roomId, existingToken = "") {
+      if (joining || active) return;
+      if (!/^[0-9a-f]{32}$/i.test(roomId)) {
+        status.textContent = "Room codes must be 32 hexadecimal characters.";
+        return;
+      }
+      joining = true;
+      const attempt = ++joinAttempt;
+      joinButton.textContent = "Cancel";
+      room = roomId.toLowerCase();
+      try {
+        token = existingToken || getRoomToken(room) || randomToken();
+      } catch (error) {
+        joining = false;
+        joinButton.textContent = "Join room";
+        status.textContent = `Unable to create a secure player token: ${error.message}. Open this page over HTTPS.`;
+        return;
+      }
+      status.textContent = "Looking for the room's game instance... Tap Cancel to stop.";
+      const deadline = performance.now() + 30000;
+      while (joining && attempt === joinAttempt && !active) {
+        try {
+          const response = await requestJson(
+            `/doom/multiplayer/join?room=${room}&token=${token}`,
+          );
+          if (!joining || attempt !== joinAttempt) return;
+          if (response.status === 404 || response.status === 503) {
+            if (performance.now() >= deadline) {
+              joining = false;
+              joinButton.textContent = "Join room";
+              status.textContent = "Couldn't reach the room's instance. Check the link and try again; the room may have expired.";
+              return;
+            }
+            await sleep(400);
+            continue;
+          }
+          if (!response.ok) {
+            const reason = await response.text();
+            if (!joining || attempt !== joinAttempt) return;
+            status.textContent = `Unable to join room: HTTP ${response.status}: ${reason}`;
+            joining = false;
+            joinButton.textContent = "Join room";
+            return;
+          }
+          const details = await response.json();
+          if (!joining || attempt !== joinAttempt) return;
+          playerIndex = details.player;
+          saveRoomToken(room, token);
+          history.replaceState(null, "", `?room=${room}`);
+          const link = `${location.origin}${location.pathname}?room=${room}`;
+          const linkElement = document.getElementById("room-link");
+          linkElement.href = link;
+          linkElement.textContent = link;
+          document.getElementById("player").textContent =
+            `You are Player ${playerIndex + 1} (${details.players}/${details.capacity} joined).`;
+          document.getElementById("lobby").style.display = "none";
+          document.getElementById("room-panel").style.display = "block";
+          document.getElementById("game").style.display = "block";
+          canvas.style.display = "block";
+          status.textContent = `Room ${room}`;
+          joining = false;
+          joinButton.textContent = "Join room";
+          active = true;
+          pollFrames();
+          return;
+        } catch (error) {
+          if (!joining || attempt !== joinAttempt) return;
+          status.textContent = `Waiting for room: ${error.message}`;
+          if (performance.now() >= deadline) {
+            joining = false;
+            joinButton.textContent = "Join room";
+            status.textContent = `Unable to join room: ${error.message}. Check your connection and try again.`;
+            return;
+          }
+          await sleep(700);
+        }
+      }
+    }
+
+    async function pollFrames() {
+      while (active) {
+        const started = performance.now();
+        try {
+          const response = await requestJson(
+            `/doom/multiplayer/frame?room=${room}&token=${token}&player=${playerIndex}&keys=${keys}`,
+          );
+          if (response.status === 404) {
+            inputStatus.textContent = "Finding the room's instance...";
+            await sleep(350);
+            continue;
+          }
+          if (response.status === 403) {
+            active = false;
+            lastSequence = null;
+            inputStatus.textContent = "Rejoining room...";
+            await joinRoom(room, token);
+            return;
+          }
+          if (response.status === 400 || response.status === 409) {
+            inputStatus.textContent = `Disconnected: HTTP ${response.status}: ${await response.text()}`;
+            active = false;
+            music?.stop();
+            return;
+          }
+          if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+          const bytes = await response.arrayBuffer();
+          if (bytes.byteLength < 12 + frameSize) throw new Error("Truncated frame response");
+          const view = new DataView(bytes);
+          const sequence = `${view.getUint32(4, true)}:${view.getUint32(0, true)}`;
+          const audioLength = view.getUint32(8 + frameSize, true);
+          if (audioLength > 1_000_000 || bytes.byteLength !== 12 + frameSize + audioLength) {
+            throw new Error("Invalid frame audio length");
+          }
+          if (sequence !== lastSequence) {
+            render(new Uint8Array(bytes, 8, frameSize));
+            const audioEvents = new Uint8Array(bytes, 12 + frameSize, audioLength);
+            if (audioEvents.length) playAudioEvents(audioEvents);
+            lastSequence = sequence;
+          }
+          inputStatus.textContent = "Connected · controls are live";
+        } catch (error) {
+          inputStatus.textContent = `Reconnecting: ${error.message}`;
+          await sleep(500);
+        }
+        await sleep(Math.max(0, 1000 / 35 - (performance.now() - started)));
+      }
+    }
+
+    function updateKeys() {
+      keys = 0;
+      for (const code of pressed) keys |= 1 << keyBits[code];
+      for (const code of touchPointers.values()) keys |= 1 << keyBits[code];
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (!active || !(event.code in keyBits)) return;
+      event.preventDefault();
+      enableAudio();
+      pressed.add(event.code);
+      updateKeys();
+    });
+    document.addEventListener("keyup", (event) => {
+      if (!(event.code in keyBits) || !pressed.has(event.code)) return;
+      event.preventDefault();
+      pressed.delete(event.code);
+      updateKeys();
+    });
+    function clearControls() {
+      pressed.clear();
+      touchPointers.clear();
+      document.querySelectorAll(".touch-controls-button.pressed").forEach((button) => {
+        button.classList.remove("pressed");
+      });
+      updateKeys();
+    }
+    window.addEventListener("blur", clearControls);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) clearControls();
+    });
+    document.querySelectorAll(".touch-controls-button").forEach((button) => {
+      button.addEventListener("pointerdown", (event) => {
+        if (!active) return;
+        event.preventDefault();
+        enableAudio();
+        touchPointers.set(event.pointerId, button.dataset.key);
+        button.classList.add("pressed");
+        button.setPointerCapture(event.pointerId);
+        updateKeys();
+      });
+      function releasePointer(event) {
+        touchPointers.delete(event.pointerId);
+        if (!Array.from(touchPointers.values()).includes(button.dataset.key)) {
+          button.classList.remove("pressed");
+        }
+        updateKeys();
+      }
+      button.addEventListener("pointerup", releasePointer);
+      button.addEventListener("pointercancel", releasePointer);
+      button.addEventListener("lostpointercapture", releasePointer);
+    });
+    document.getElementById("create").addEventListener("click", createRoom);
+    joinButton.addEventListener("click", () => {
+      if (joining) {
+        joining = false;
+        joinAttempt++;
+        joinButton.textContent = "Join room";
+        status.textContent = "Room search cancelled.";
+        return;
+      }
+      enableAudio();
+      let value = roomCode.value.trim();
+      try {
+        value = new URL(value).searchParams.get("room") || value;
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+      }
+      joinRoom(value);
+    });
+
+    const queryRoom = new URLSearchParams(location.search).get("room");
+    if (queryRoom) {
+      roomCode.value = queryRoom;
+      joinRoom(queryRoom);
+    }
+  </script>
+</body>
+</html>

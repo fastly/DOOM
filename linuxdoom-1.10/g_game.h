@@ -25,6 +25,7 @@
 
 #include "doomdef.h"
 #include "d_event.h"
+#include "d_ticcmd.h"
 
 
 byte* G_DoSerialize (int* outlen);
@@ -36,6 +37,10 @@ void G_DoDeserialize(byte* data, int length);
 void G_DeathMatchSpawnPlayer (int playernum);
 
 void G_InitNew (skill_t skill, int episode, int map);
+
+#ifdef NEBULA
+void G_BuildTiccmdForPlayer (ticcmd_t *cmd, int player, unsigned int keys);
+#endif
 
 // Can be called by the startup code or M_Responder.
 // A normal game starts at map 1,

@@ -25,10 +25,36 @@ concurrency. Input is unauthenticated, so anyone can control a game reached by
 their request. There are no checkpoints; game state is per instance and can
 disappear when an instance is retired. Only one stream at a time can use each
 instance's engine. The uncompressed stream uses roughly 2.3 MB/s per viewer.
-Press a game key to enable browser sound. The guest
+Touch devices show movement, strafe, fire, use and run buttons below the canvas.
+Hold multiple buttons together to combine actions. Releasing a touch or leaving
+the page clears its input. Press a game key or touch a control to enable browser sound. The guest
 sends sound effects and music changes with the video stream. Music uses a
 lightweight browser synthesizer, so instruments do not match the original
 soundtrack.
+
+The multiplayer deathmatch is a separate page at
+`https://nebula.justinliew.net/doom/multiplayer`. Create a room and share its
+link with up to three other players. All players' inputs advance one shared
+four-player deathmatch without monsters; each player receives their own rendered view and
+positional sound effects. The browser retries room requests until they reach
+the instance hosting that room. Viewpoints are rendered for occupied slots;
+bandwidth and rendering work scale with the number of connected viewers, up to
+four. Multiplayer uses HTTP polling and may feel less responsive than the
+single-player stream, especially with higher latency.
+
+On touch devices, use the on-screen movement, strafe, fire, use and run buttons;
+they support simultaneous touches. Open the host's room link to join
+automatically, or paste the link or room code into the lobby and tap Join room.
+Room searches can be cancelled and retried.
+
+Each Nebula instance has one Doom engine state and can run either the existing
+single-player stream or one multiplayer room, not both. The first mode to
+initialize an instance owns it for that instance's lifetime. Multiplayer room
+creation retries while a single-player stream is active and asks Nebula to
+retire an idle instance with an existing engine so a fresh one can host the
+room. The `/doom` page retries busy-instance responses. Room and game state
+are instance-local and disappear when that instance is retired. Inactive
+non-host player slots become available again after 60 seconds.
 
 The stream response reports its instance's hard limit in
 `X-Doom-Concurrency-Limit`. A limit of at least two is required for input to
