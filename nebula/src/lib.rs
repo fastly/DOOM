@@ -62,11 +62,14 @@ struct DoomInput {
 
 struct MultiplayerRoom {
     id: String,
+    browser_relay: bool,
+    relay_mask: u32,
     players: [Option<String>; MULTIPLAYER_PLAYERS],
     keys: [u32; MULTIPLAYER_PLAYERS],
     input_updated: [u64; MULTIPLAYER_PLAYERS],
     frames: [Vec<u8>; MULTIPLAYER_PLAYERS],
     audio: [Vec<u8>; MULTIPLAYER_PLAYERS],
+    last_activity: u64,
     sequence: u64,
     next_tick: u64,
     tick_interval: u64,
@@ -137,6 +140,25 @@ impl HttpGuest for Component {
                 let is_post = matches!(request.get_method(), Method::Post);
                 drop(request);
                 return multiplayer_create(&path, is_post);
+            }
+            Some("/doom/multiplayer/relay") | Some("/doom/multiplayer/relay/") => {
+                drop(request);
+                return answer_with_type(
+                    include_str!("doom_multiplayer.html"),
+                    "text/html; charset=utf-8",
+                );
+            }
+            Some("/doom/multiplayer/relay.js") => {
+                drop(request);
+                return answer_with_type(
+                    include_str!("doom_relay.js"),
+                    "text/javascript; charset=utf-8",
+                );
+            }
+            Some("/doom/multiplayer/relay/frame") => {
+                let is_post = matches!(request.get_method(), Method::Post);
+                drop(request);
+                return multiplayer_relay_frame(&path, is_post);
             }
             Some("/doom/multiplayer/join") => {
                 let is_post = matches!(request.get_method(), Method::Post);
@@ -314,8 +336,17 @@ fn multiplayer_create(path: &str, is_post: bool) -> Result<Response, ErrorCode> 
             return response_with_status("room unavailable\n", "text/plain", 500);
         }
     };
-    if let Some(room) = current.as_ref() {
+    let now = wasi::clocks::monotonic_clock::now();
+    if current
+        .as_ref()
+        .is_some_and(|room| multiplayer_timing::room_is_idle(now, room.last_activity))
+    {
+        eprintln!("retiring instance with an inactive DOOM multiplayer room");
+        *current = None;
+    }
+    if let Some(room) = current.as_mut() {
         if room.players[0].as_deref() == Some(host_token) {
+            room.last_activity = now;
             return multiplayer_room_response(room, 0);
         }
         return response_with_status(
@@ -372,11 +403,14 @@ fn multiplayer_create(path: &str, is_post: bool) -> Result<Response, ErrorCode> 
     players[0] = Some(host_token.to_owned());
     *current = Some(MultiplayerRoom {
         id: room_id,
+        browser_relay: query_param(path, "relay") == Some("1"),
+        relay_mask: 0,
         players,
         keys: [0; MULTIPLAYER_PLAYERS],
         input_updated: [0; MULTIPLAYER_PLAYERS],
         frames: std::array::from_fn(|_| Vec::new()),
         audio: std::array::from_fn(|_| Vec::new()),
+        last_activity: wasi::clocks::monotonic_clock::now(),
         sequence: 0,
         next_tick: 0,
         tick_interval: 1_000_000_000u64 / tick_rate as u64,
@@ -404,6 +438,9 @@ fn multiplayer_join(path: &str, is_post: bool) -> Result<Response, ErrorCode> {
     let Some(room) = current.as_mut().filter(|room| room.id == room_id) else {
         return response_with_status("room is not on this instance\n", "text/plain", 404);
     };
+    if room.browser_relay {
+        return response_with_status("use the host's WebRTC invitation\n", "text/plain", 409);
+    }
 
     let now = wasi::clocks::monotonic_clock::now();
     for player in 1..MULTIPLAYER_PLAYERS {
@@ -429,6 +466,7 @@ fn multiplayer_join(path: &str, is_post: bool) -> Result<Response, ErrorCode> {
         return response_with_status("room is full\n", "text/plain", 409);
     };
     room.input_updated[player] = now;
+    room.last_activity = now;
     multiplayer_room_response(room, player)
 }
 
@@ -465,6 +503,9 @@ fn multiplayer_frame(path: &str, is_post: bool) -> Result<Response, ErrorCode> {
     let Some(room) = current.as_mut().filter(|room| room.id == room_id) else {
         return response_with_status("room is not on this instance\n", "text/plain", 404);
     };
+    if room.browser_relay {
+        return response_with_status("use the browser relay endpoint\n", "text/plain", 409);
+    }
     if room.players[player].as_deref() != Some(token) {
         return response_with_status(
             "player token does not match this room slot\n",
@@ -476,43 +517,65 @@ fn multiplayer_frame(path: &str, is_post: bool) -> Result<Response, ErrorCode> {
     room.keys[player] = keys;
     room.input_updated[player] = now;
 
-    let (ticks, next_tick) = multiplayer_timing::due_ticks(now, room.next_tick, room.tick_interval);
-    if ticks > 0 || room.frames[player].is_empty() {
-        let current_keys: [u32; MULTIPLAYER_PLAYERS] = std::array::from_fn(|index| {
-            if room.players[index].is_some()
-                && now.saturating_sub(room.input_updated[index]) <= DOOM_INPUT_TIMEOUT_NS
-            {
-                room.keys[index]
-            } else {
-                0
-            }
-        });
-        let player_mask = if ticks > 0 {
-            room.players
-                .iter()
-                .enumerate()
-                .fold(0, |mask, (index, slot)| {
-                    mask | (u32::from(slot.is_some()) << index)
-                })
+    let current_keys = std::array::from_fn(|index| {
+        if room.players[index].is_some()
+            && now.saturating_sub(room.input_updated[index]) <= DOOM_INPUT_TIMEOUT_NS
+        {
+            room.keys[index]
         } else {
-            1 << player
-        };
+            0
+        }
+    });
+    let player_mask = room
+        .players
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, slot)| {
+            mask | (u32::from(slot.is_some()) << index)
+        });
+    if let Err(message) = advance_multiplayer(room, now, current_keys, player_mask) {
+        return response_with_status(message, "text/plain", 500);
+    }
+    room.last_activity = now;
+    match multiplayer_packet(room, player) {
+        Ok(packet) => answer_bytes(packet, "application/octet-stream"),
+        Err(message) => response_with_status(message, "text/plain", 500),
+    }
+}
+
+fn advance_multiplayer(
+    room: &mut MultiplayerRoom,
+    now: u64,
+    current_keys: [u32; MULTIPLAYER_PLAYERS],
+    player_mask: u32,
+) -> Result<(), &'static str> {
+    let (ticks, next_tick) = multiplayer_timing::due_ticks(now, room.next_tick, room.tick_interval);
+    let missing_mask = room
+        .frames
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, frame)| {
+            mask | (u32::from(frame.is_empty()) << index)
+        })
+        & player_mask;
+    if ticks > 0 || missing_mask != 0 {
+        let render_mask = if ticks > 0 { player_mask } else { missing_mask };
         let mut frame_data = vec![0; DOOM_FRAME_SIZE * MULTIPLAYER_PLAYERS];
         if unsafe {
             nebula_doom_multiplayer_step(
                 current_keys.as_ptr(),
                 ticks,
-                player_mask,
+                render_mask,
                 frame_data.as_mut_ptr(),
                 DOOM_FRAME_SIZE,
             )
         } != 0
         {
             eprintln!("DOOM returned invalid multiplayer frames");
-            return response_with_status("multiplayer frame unavailable\n", "text/plain", 500);
+            return Err("multiplayer frame unavailable\n");
         }
         for (index, frame) in room.frames.iter_mut().enumerate() {
-            if player_mask & (1 << index) != 0 {
+            if render_mask & (1 << index) != 0 {
                 let start = index * DOOM_FRAME_SIZE;
                 frame.clear();
                 frame.extend_from_slice(&frame_data[start..start + DOOM_FRAME_SIZE]);
@@ -524,15 +587,18 @@ fn multiplayer_frame(path: &str, is_post: bool) -> Result<Response, ErrorCode> {
             room.next_tick = next_tick;
         }
     }
+    Ok(())
+}
 
+fn multiplayer_packet(room: &MultiplayerRoom, player: usize) -> Result<Vec<u8>, &'static str> {
     if room.frames[player].len() != DOOM_FRAME_SIZE {
         eprintln!("DOOM multiplayer frame cache has invalid size");
-        return response_with_status("multiplayer frame unavailable\n", "text/plain", 500);
+        return Err("multiplayer frame unavailable\n");
     }
     let audio = &room.audio[player];
     if audio.len() > MAX_SOUND_BYTES {
         eprintln!("DOOM multiplayer audio cache exceeds the frame limit");
-        return response_with_status("multiplayer audio unavailable\n", "text/plain", 500);
+        return Err("multiplayer audio unavailable\n");
     }
 
     let mut response = Vec::with_capacity(12 + DOOM_FRAME_SIZE + audio.len());
@@ -540,6 +606,76 @@ fn multiplayer_frame(path: &str, is_post: bool) -> Result<Response, ErrorCode> {
     response.extend_from_slice(&room.frames[player]);
     response.extend_from_slice(&(audio.len() as u32).to_le_bytes());
     response.extend_from_slice(audio);
+    Ok(response)
+}
+
+fn multiplayer_relay_frame(path: &str, is_post: bool) -> Result<Response, ErrorCode> {
+    if !is_post {
+        return response_with_status("POST required\n", "text/plain", 405);
+    }
+    let Some(room_id) = query_param(path, "room").filter(|value| is_hex_token(value)) else {
+        return response_with_status("invalid room id\n", "text/plain", 400);
+    };
+    let Some(token) = query_param(path, "token").filter(|value| is_hex_token(value)) else {
+        return response_with_status("invalid host token\n", "text/plain", 400);
+    };
+    let Some(mask) = query_param(path, "mask")
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|value| *value < 16 && value & 1 == 1)
+    else {
+        return response_with_status("invalid player mask\n", "text/plain", 400);
+    };
+    let Some(keys) = query_param(path, "keys").and_then(multiplayer_timing::relay_keys) else {
+        return response_with_status("four valid input masks required\n", "text/plain", 400);
+    };
+    let mut current = match MULTIPLAYER_ROOM.lock() {
+        Ok(room) => room,
+        Err(error) => {
+            eprintln!("DOOM relay room lock poisoned: {error}");
+            return response_with_status("room unavailable\n", "text/plain", 500);
+        }
+    };
+    let Some(room) = current.as_mut().filter(|room| room.id == room_id) else {
+        return response_with_status("room is not on this instance\n", "text/plain", 404);
+    };
+    if !room.browser_relay || room.players[0].as_deref() != Some(token) {
+        return response_with_status("relay host authorization required\n", "text/plain", 403);
+    }
+    let newly_connected = mask & !room.relay_mask;
+    if newly_connected != 0 {
+        unsafe { nebula_doom_replay_music() };
+        for player in 0..MULTIPLAYER_PLAYERS {
+            if newly_connected & (1 << player) != 0 {
+                room.frames[player].clear();
+            }
+        }
+    }
+    room.relay_mask = mask;
+    let current_keys = std::array::from_fn(|index| {
+        if mask & (1 << index) != 0 {
+            keys[index]
+        } else {
+            0
+        }
+    });
+    let now = wasi::clocks::monotonic_clock::now();
+    if let Err(message) = advance_multiplayer(room, now, current_keys, mask) {
+        return response_with_status(message, "text/plain", 500);
+    }
+    room.last_activity = now;
+    let mut response = b"DMR1".to_vec();
+    for player in 0..MULTIPLAYER_PLAYERS {
+        if mask & (1 << player) == 0 {
+            continue;
+        }
+        let packet = match multiplayer_packet(room, player) {
+            Ok(packet) => packet,
+            Err(message) => return response_with_status(message, "text/plain", 500),
+        };
+        response.push(player as u8);
+        response.extend_from_slice(&(packet.len() as u32).to_le_bytes());
+        response.extend_from_slice(&packet);
+    }
     answer_bytes(response, "application/octet-stream")
 }
 

@@ -47,6 +47,44 @@ they support simultaneous touches. Open the host's room link to join
 automatically, or paste the link or room code into the lobby and tap Join room.
 Room searches can be cancelled and retried.
 
+### Browser-hosted WebRTC prototype
+
+Open `https://nebula.justinliew.net/doom/multiplayer/relay` and select
+**Host WebRTC game**. Player 1 creates the Nebula engine and receives an
+invitation link. Share that complete link (including its `#` fragment) with
+up to three friends. Remote players exchange inputs, frames and positional
+audio directly with Player 1 over WebRTC; they never join or poll the Nebula
+engine themselves. Keyboard and touch controls are supported.
+
+Connection offers and answers go through the separate Fastly Compute service
+in `compute/signaling`, backed by the `signals` KV resource. It carries no
+game inputs, video or audio. Signaling records expire after one hour. Invitation
+links grant room access; keep them private. Host engine credentials are never
+sent to remote players or the signaling service. Claimed guest slots are not
+reused in this prototype: create a new room to replace a disconnected player.
+
+The host must keep its tab open and foregrounded. Its upload bandwidth scales
+with remote viewers (about 2.3 MB/s per player before audio/protocol overhead).
+This reduces engine-affinity requests to one browser but does **not** make
+the host's Nebula requests sticky; the host still retries wrong-instance
+responses, and engine retirement loses the room. WebRTC uses public Google
+STUN for NAT discovery; no TURN relay is configured, so restrictive networks
+or some mobile/carrier NATs may not connect. Such failures are reported rather
+than falling back to instance-local joining.
+If ICE gathering is still incomplete after 15 seconds, the browser tries the
+candidates already gathered; without any candidates it reports a setup error.
+Later candidates are not signaled, so some networks may still require TURN.
+The joining page distinguishes waiting for Player 1's signaling answer from
+establishing the direct WebRTC connection. A player leaving an established
+connection is reported as a disconnection, not an initial TURN-related failure.
+
+The host-only POST endpoint `/doom/multiplayer/relay/frame` accepts exactly four
+input masks (`keys=0,0,0,0`) and a four-bit connected-player `mask` including
+Player 1. It requires the host's room token and a room created with `relay=1`.
+It returns `DMR1`, followed by each occupied player's index (u8), packet length
+(u32 little-endian), and the existing sequence/frame/audio packet. WebRTC
+packets are chunked into 16 KiB payloads with bounded reassembly/send queues.
+
 Each Nebula instance has one Doom engine state and can run either the existing
 single-player stream or one multiplayer room, not both. The first mode to
 initialize an instance owns it for that instance's lifetime. Multiplayer room
@@ -54,7 +92,10 @@ creation retries while a single-player stream is active and asks Nebula to
 retire an idle instance with an existing engine so a fresh one can host the
 room. The `/doom` page retries busy-instance responses. Room and game state
 are instance-local and disappear when that instance is retired. Inactive
-non-host player slots become available again after 60 seconds.
+non-host player slots become available again after 60 seconds. When a new room
+is requested on an instance whose previous multiplayer room has had no
+authorized player activity for 60 seconds, that instance is retired so a new
+engine can eventually be created. Active rooms are not retired by this rule.
 
 The stream response reports its instance's hard limit in
 `X-Doom-Concurrency-Limit`. A limit of at least two is required for input to

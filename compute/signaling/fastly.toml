@@ -1,0 +1,8 @@
+manifest_version = 3
+name = "doom-signaling"
+language = "rust"
+service_id = "GpokY1RnFMJi8sH6MT5HcJ"
+description = "Doom WebRTC connection setup; no game traffic"
+
+[scripts]
+build = "cargo build --release --target wasm32-wasip1 --bin doom-signaling && mkdir -p bin && cp target/wasm32-wasip1/release/doom-signaling.wasm bin/main.wasm"

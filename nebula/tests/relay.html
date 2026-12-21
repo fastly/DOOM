@@ -1,0 +1,103 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DOOM WebRTC packet tests</title>
+<pre id="result">Running...</pre>
+<script src="../src/doom_relay.js"></script>
+<script>
+  const result = document.getElementById("result");
+  function assert(value, message) {
+    if (!value) throw new Error(message);
+  }
+  (async () => { try {
+    const received = [], statuses = [], chunks = [];
+    const relay = new DoomBrowserRelay({
+      packet: (packet) => received.push(new Uint8Array(packet)),
+      status: (message) => statuses.push(message),
+    });
+    const sender = {
+      packetId: 0,
+      channel: { readyState: "open", bufferedAmount: 0, send: (chunk) => chunks.push(chunk) },
+    };
+    const packet = Uint8Array.from({ length: 164780 }, (_, i) => i % 251);
+    relay.sendPacket(sender, packet.buffer);
+    assert(chunks.length > 1, "Large packets must be chunked");
+    const receiver = { pending: null };
+    for (const chunk of chunks) relay.receiveChunk(receiver, chunk.buffer);
+    assert(received.length === 1 && received[0].every((value, i) => value === packet[i]),
+      "Chunked packets must round-trip exactly, including audio larger than 64 KiB");
+    let rejected = false;
+    try { relay.receiveChunk({ pending: null }, chunks[1].buffer); }
+    catch { rejected = true; }
+    assert(rejected, "Missing initial chunks must be rejected");
+    const invalid = chunks[0].slice();
+    new DataView(invalid.buffer).setUint32(4, relay.maxPacket + 1, true);
+    rejected = false;
+    try { relay.receiveChunk({ pending: null }, invalid.buffer); }
+    catch { rejected = true; }
+    assert(rejected, "Oversized reassembly must be rejected before allocation");
+    const count = chunks.length;
+    sender.channel.bufferedAmount = 2_500_000;
+    relay.sendPacket(sender, packet.buffer);
+    assert(chunks.length === count && statuses.length === 1,
+      "Backpressure must skip the whole packet and report the slow connection");
+    const RealPeerConnection = window.RTCPeerConnection;
+    try {
+      window.RTCPeerConnection = class extends EventTarget {
+        constructor() { super(); this.connectionState = "new"; }
+        close() { this.connectionState = "closed"; this.dispatchEvent(new Event("connectionstatechange")); }
+      };
+      relay.hosting = true;
+      const peer = relay.newPeer(1);
+      const channel = new EventTarget();
+      relay.bindChannel(peer, 1, channel);
+      channel.dispatchEvent(new Event("open"));
+      peer.keys = 65;
+      channel.dispatchEvent(new Event("close"));
+      assert(peer.pc.connectionState === "closed" && peer.keys === 0,
+        "Closing a guest channel must close its peer and clear held input");
+      assert(statuses.at(-1).includes("disconnected"),
+        "An intentional guest departure must not be reported as a TURN failure");
+      const lostPeer = relay.newPeer(2);
+      const lostChannel = new EventTarget();
+      relay.bindChannel(lostPeer, 2, lostChannel);
+      lostChannel.dispatchEvent(new Event("open"));
+      lostPeer.pc.connectionState = "failed";
+      lostPeer.pc.dispatchEvent(new Event("connectionstatechange"));
+      assert(statuses.at(-1).includes("lost the game connection") && !statuses.at(-1).includes("TURN"),
+        "An established connection that fails must not be reported as a failed initial connection");
+      const failedPeer = relay.newPeer(3);
+      failedPeer.pc.connectionState = "failed";
+      failedPeer.pc.dispatchEvent(new Event("connectionstatechange"));
+      assert(statuses.at(-1).includes("could not connect directly"),
+        "An initial connection failure must still be reported");
+      relay.stop();
+    } finally {
+      window.RTCPeerConnection = RealPeerConnection;
+    }
+    const realSetTimeout = window.setTimeout;
+    try {
+      window.setTimeout = (callback, delay, ...args) =>
+        realSetTimeout(callback, delay === 15000 ? 0 : delay, ...args);
+      const gathering = new EventTarget();
+      gathering.iceGatheringState = "gathering";
+      gathering.localDescription = { sdp: "v=0\r\na=candidate:1 1 UDP 1 host.local 1234 typ host\r\n" };
+      await relay.gather(gathering);
+      assert(statuses.at(-1).includes("available network candidates"),
+        "Gathering timeout with a local candidate must continue and report the fallback");
+      gathering.localDescription = { sdp: "v=0\r\n" };
+      let timeoutError;
+      try { await relay.gather(gathering); }
+      catch (error) { timeoutError = error; }
+      assert(timeoutError?.message.includes("without any network candidates"),
+        "Gathering timeout without candidates must report a failure");
+      gathering.iceGatheringState = "complete";
+      await relay.gather(gathering);
+    } finally {
+      window.setTimeout = realSetTimeout;
+    }
+    result.textContent = "PASS: packet bounds, connection lifecycle and ICE gathering timeout fallback";
+  } catch (error) {
+    result.textContent = `FAIL: ${error.message}`;
+    throw error;
+  } })();
+</script>
